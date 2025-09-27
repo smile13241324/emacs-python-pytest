@@ -26,6 +26,7 @@
 (require 'dash)
 (require 'transient)
 (require 's)
+(require 'subr-x)
 
 (require 'projectile nil t)
 (require 'project nil t)
@@ -147,13 +148,12 @@ and to be set via .dir-locals.el."
 
 (defcustom python-pytest-project-name-override nil
   "Override project name.
-It should be set in monorepo which has multiple roots to run pytest.
-Each root must have setting for `python-pytest-project-root-override'
-in .dir-locals.el.
 
-It is also intended to be set via .dir-locals.el."
+Set this to a human-readable project name for display in the buffer name.
+In monorepos with multiple roots (set via `python-pytest-project-root-override'),
+give each root a distinct name via .dir-locals.el."
   :group 'python-pytest
-  :type '(choice directory
+  :type '(choice (string :tag "Project name")
                  (const :tag "No override" nil)))
 
 (defcustom python-pytest-use-treesit (featurep 'treesit)
@@ -165,6 +165,11 @@ variable to t. Users that are running a version of Emacs that
 don't support treesit should set this variable to nil."
   :group 'python-pytest
   :type 'boolean)
+
+(defcustom python-pytest-check-executable t
+  "If non-nil, verify `python-pytest-executable' before running pytest."
+  :type 'boolean
+  :group 'python-pytest)
 
 (defvar python-pytest--history nil
   "History for pytest invocations.")
@@ -436,6 +441,7 @@ function name, the node-id for a function inside a class is
 TestClass::test_my_function, the node-id for a function inside a
 class that is inside another class is
 TestClassParent::TestClassChild::test_my_function."
+  (python-pytest--ensure-executable)
   (setq args (python-pytest--transform-arguments args))
   (when (and file (file-name-absolute-p file))
     (setq file (python-pytest--relative-file-name file)))
@@ -445,7 +451,7 @@ TestClassParent::TestClassChild::test_my_function."
                 (file file))))
     (when thing
       (setq args (-snoc args (python-pytest--shell-quote thing))))
-    (setq args (cons python-pytest-executable args)
+    (setq args (cons (python-pytest--maybe-quote-exe python-pytest-executable) args)
           command (s-join " " args))
     (python-pytest--run-command
      :command command
@@ -462,6 +468,8 @@ TestClassParent::TestClassChild::test_my_function."
             (read-shell-command
              "Command: "
              command 'python-pytest--history)))
+    ;; Validate final command string before launching the shell
+    (python-pytest--ensure-command-executable command)
     (add-to-history 'python-pytest--history command)
     (setq python-pytest--history (-uniq python-pytest--history))
     (puthash (python-pytest--project-root) command
@@ -496,7 +504,7 @@ TestClassParent::TestClassChild::test_my_function."
       (make-comint-in-buffer
        "pytest" buffer
        python-pytest-shell-executable
-       nil "-c" command)
+       nil (python-pytest--shell-command-flag) command)
       (run-hooks 'python-pytest-started-hook)
       (setq process (get-buffer-process buffer))
       (set-process-sentinel process #'python-pytest--process-sentinel))))
@@ -519,7 +527,7 @@ transient keyword :if must be a function."
     (format "'%s'" (s-replace "'" "'\"'\"'" s))))
 
 (defun python-pytest--get-buffer ()
-  "Get a create a suitable compilation buffer."
+  "Get or create a suitable compilation buffer."
   (if (eq major-mode 'python-pytest-mode)
       (current-buffer)  ;; re-use buffer
     (let ((name python-pytest-buffer-name))
@@ -531,7 +539,7 @@ transient keyword :if must be a function."
   "Process sentinel helper to run hooks after PROC finishes."
   (with-current-buffer (process-buffer proc)
     (compilation-mode)
-    (read-only-mode -1)		  ;; required for python-pytest-repeat
+    (read-only-mode -1)     ;; required for python-pytest-repeat
     (use-local-map python-pytest-finished-mode-map)
     (run-hooks 'python-pytest-finished-hook)))
 
@@ -937,6 +945,81 @@ variable."
         (with-current-buffer it
           (save-buffer)))))
    (t nil)))
+
+(defun python-pytest--ensure-executable ()
+  "Ensure the configured executable looks runnable; otherwise signal `user-error'.
+
+Accepts either:
+- a single real executable path (absolute or on PATH), possibly with spaces
+- a composite launcher string (e.g., \"poetry run pytest\"); in that case, the
+  head token must exist on PATH. This does not guarantee the subcommand exists."
+  (when python-pytest-check-executable
+    (let* ((exe (and (boundp 'python-pytest-executable) python-pytest-executable))
+           (exe (and (stringp exe) (string-trim exe)))
+           (head (and exe (car (split-string exe "[[:space:]]+" t)))))
+      (cond
+       ((or (null exe) (string-empty-p exe))
+        (user-error "[python-pytest] python-pytest-executable is empty."))
+
+       ;; If the whole string is an absolute path that is executable, accept it.
+       ;; (file-executable-p) also works on Unix-like paths with spaces.
+       ((file-executable-p exe) t)
+
+       ;; Else, accept a composite launcher if the head exists on PATH.
+       ((and head (executable-find head)) t)
+
+       (t
+        (user-error "[python-pytest] \"%s\" not found in PATH. Set `python-pytest-executable' to a real program." (or head exe)))))))
+
+(defun python-pytest--ensure-command-executable (command)
+  "Validate COMMAND's head token is executable or an absolute executable path.
+
+This protects the `python-pytest-repeat' and \"edit command\" flows where
+a previously stored or manually edited command might be invalid."
+  (when python-pytest-check-executable
+    (let* ((trimmed (and (stringp command) (string-trim command)))
+           (head0   (and trimmed (car (split-string trimmed "[[:space:]]+" t))))
+           (head    (python-pytest--strip-quotes head0)))
+      (cond
+       ((or (null trimmed) (string-empty-p trimmed))
+        (user-error "[python-pytest] Command is empty."))
+       ((null head)
+        (user-error "[python-pytest] Malformed command."))
+       ((file-executable-p head) t)
+       ((executable-find head) t)
+       (t
+        (user-error "[python-pytest] \"%s\" not found in PATH. Edit the command or adjust configuration." head))))))
+
+(defun python-pytest--maybe-quote-exe (exe)
+  "Return EXE quoted if it is a single executable path containing spaces."
+  (let ((has-space (and (stringp exe) (string-match-p "[[:space:]]" exe)))
+        (composite (and (stringp exe)
+                        (cadr (split-string exe "[[:space:]]+" t))))) ;; more than one token
+    (cond
+     ;; Single path with spaces: quote
+     ((and has-space (not composite)) (python-pytest--shell-quote exe))
+     ;; Otherwise: keep as-is (covers composite launchers and simple names)
+     (t exe))))
+
+(defun python-pytest--shell-command-flag ()
+  (cond
+   ((eq system-type 'windows-nt)
+    (pcase (file-name-nondirectory (or python-pytest-shell-executable ""))
+      ((or "powershell.exe" "powershell") "-Command")
+      ((or "cmdproxy.exe"   "cmdproxy"  "cmd.exe" "cmd") "/c")
+      (_ "/c"))) ;; reasonable default for cmd family
+   (_ "-c")))
+
+(defun python-pytest--strip-quotes (s)
+  "Return S without a single pair of surrounding quotes if present."
+  (cond
+   ((and (stringp s)
+         (>= (length s) 2)
+         (let ((c (aref s 0)))
+           (and (or (eq c ?\") (eq c ?\'))
+                (eq c (aref s (1- (length s)))))))
+    (substring s 1 (1- (length s))))
+   (t s)))
 
 
 ;; third party integration
